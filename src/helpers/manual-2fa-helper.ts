@@ -160,7 +160,7 @@ async function pickAccount(accounts: Account[], email?: string): Promise<Account
     return picked
 }
 
-const SIGN_IN_HOSTS = ['login.live.com', 'login.microsoftonline.com', 'account.live.com']
+const SIGN_IN_HOSTS = ['login.live.com', 'login.microsoft.com', 'login.microsoftonline.com', 'account.live.com']
 
 function onSignInPage(page: Page): boolean {
     try {

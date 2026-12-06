@@ -20,6 +20,7 @@ export class Login {
     // Flag to prevent spamming passkey logs after first handling
     private passkeyHandled: boolean = false
     private termsUpdateClicks: number = 0
+    private passkeyInterruptSkips: number = 0
     private lastNoPromptLog: number = 0
     private noPromptIterations: number = 0
     private humanBehavior: HumanBehaviorSimulator
@@ -1065,40 +1066,117 @@ export class Login {
         } catch { /* ignore minor errors */ }
     }
 
+    /**
+     * Passkey-creation interstitial ("create a passkey", login.microsoft.com/consumers/fido/create).
+     * Since 2026-12-02 Microsoft inserts it into the Bing sign-in redirect; nothing proceeds until it
+     * is dismissed, so every run failed the Bing check — and, since a failed run saves no cookies,
+     * met it again the next time. Presses the page's skip/secondary control only: never the primary
+     * "create" button, never anything on another page.
+     */
+    private async skipPasskeyInterrupt(page: Page): Promise<boolean> {
+        let url: URL
+        try {
+            url = new URL(page.url())
+        } catch {
+            return false
+        }
+        const onAccountHost = ['login.microsoft.com', 'login.live.com', 'login.microsoftonline.com', 'account.live.com']
+            .some(h => url.hostname === h || url.hostname.endsWith(`.${h}`))
+        if (!onAccountHost || !/fido|passkey/i.test(url.pathname + url.search)) {
+            return false
+        }
+        if (this.passkeyInterruptSkips >= 3) {
+            return false
+        }
+
+        // The page can still be rendering when it's first seen; give its controls a moment to appear
+        // before concluding there is nothing to press.
+        await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => { })
+        await page.locator('button, [role="button"]').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => { })
+
+        const skipLabel = /skip|not now|maybe later|no thanks|cancel|スキップ|今はしない|後で|キャンセル|跳过|暂时不|以后再说|取消/i
+        const candidates = [
+            page.locator('button[data-testid="secondaryButton"]'),
+            page.locator('#idBtn_Back'),
+            page.getByRole('button', { name: skipLabel }),
+            page.getByRole('link', { name: skipLabel })
+        ]
+        for (const candidate of candidates) {
+            const control = candidate.first()
+            if (!(await control.isVisible().catch(() => false))) continue
+
+            const label = ((await control.textContent().catch(() => '')) || '').trim()
+            await control.click({ timeout: 5000 }).catch(() => control.evaluate(element => (element as HTMLElement).click()).catch(() => { }))
+            this.passkeyInterruptSkips++
+            this.bot.log(this.bot.isMobile, 'LOGIN-PASSKEY', `Passkey interstitial (${url.hostname}${url.pathname}) -> clicked "${label}"`)
+            await page.waitForTimeout(1500)
+            return true
+        }
+
+        if (this.passkeyInterruptSkips === 0) {
+            this.passkeyInterruptSkips = 3
+            const buttons = await page.locator('button, [role="button"], a').allTextContents().catch(() => [] as string[])
+            this.bot.log(this.bot.isMobile, 'LOGIN-PASSKEY', `Passkey interstitial (${url.hostname}${url.pathname}) has no skip control to press; controls on the page: ${JSON.stringify(buttons.map(t => t.trim()).filter(Boolean).slice(0, 12))}`, 'warn')
+        }
+        return false
+    }
+
     private async checkBingLogin(page: Page): Promise<void> {
         try {
             this.bot.log(this.bot.isMobile, 'LOGIN-BING', 'Verifying Bing login')
-            await page.goto('https://www.bing.com/fd/auth/signin?action=interactive&provider=windows_live_id&return_url=https%3A%2F%2Fwww.bing.com%2F')
 
-            const maxIterations = 5
+            // Two passes in the same browser: an interstitial Microsoft shows once per session (the
+            // passkey prompt above) can still have cost the first pass its few seconds, and a
+            // failed check would otherwise fail the whole run.
+            const passes = 2
+            const iterationsPerPass = 6
             let verified = false
 
-            for (let iteration = 1; iteration <= maxIterations; iteration++) {
-                const currentUrl = new URL(page.url())
+            for (let pass = 1; pass <= passes && !verified; pass++) {
+                if (pass > 1) {
+                    this.bot.log(this.bot.isMobile, 'LOGIN-BING', `Bing login not confirmed (at ${this.describeUrl(page.url())}); checking once more`, 'warn')
+                }
+                await page.goto('https://www.bing.com/fd/auth/signin?action=interactive&provider=windows_live_id&return_url=https%3A%2F%2Fwww.bing.com%2F').catch(() => { })
 
-                if (currentUrl.hostname === 'www.bing.com' && currentUrl.pathname === '/') {
-                    await this.bot.browser.utils.tryDismissAllMessages(page)
+                for (let iteration = 1; iteration <= iterationsPerPass; iteration++) {
+                    const currentUrl = new URL(page.url())
 
-                    const loggedIn = await this.checkBingLoginStatus(page)
-                    if (loggedIn || this.bot.isMobile) {
-                        this.bot.log(this.bot.isMobile, 'LOGIN-BING', 'Bing login verification passed!')
-                        verified = true
-                        break
+                    if (currentUrl.hostname === 'www.bing.com' && currentUrl.pathname === '/') {
+                        await this.bot.browser.utils.tryDismissAllMessages(page)
+
+                        const loggedIn = await this.checkBingLoginStatus(page)
+                        if (loggedIn || this.bot.isMobile) {
+                            this.bot.log(this.bot.isMobile, 'LOGIN-BING', 'Bing login verification passed!')
+                            verified = true
+                            break
+                        }
+                    }
+
+                    // The Bing sign-in redirect goes through Microsoft's account pages as well
+                    const handled = await this.acceptTermsUpdate(page) || await this.skipPasskeyInterrupt(page)
+                    if (!handled) {
+                        await this.bot.utils.wait(1000)
                     }
                 }
-
-                // The Bing sign-in redirect goes through Microsoft's account pages as well
-                await this.acceptTermsUpdate(page)
-                await this.bot.utils.wait(1000)
             }
 
             if (!verified) {
-                throw new Error('Bing login verification failed')
+                throw new Error(`Bing login verification failed (stopped at ${this.describeUrl(page.url())})`)
             }
 
         } catch (error) {
             this.bot.log(this.bot.isMobile, 'LOGIN-BING', 'An error occurred:' + error, 'error')
             throw error
+        }
+    }
+
+    /** Host + path only — sign-in URLs carry kilobytes of state. */
+    private describeUrl(url: string): string {
+        try {
+            const u = new URL(url)
+            return `${u.hostname}${u.pathname}`
+        } catch {
+            return url
         }
     }
 
