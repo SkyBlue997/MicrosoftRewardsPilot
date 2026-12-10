@@ -1140,8 +1140,10 @@ export class Login {
 
                 for (let iteration = 1; iteration <= iterationsPerPass; iteration++) {
                     const currentUrl = new URL(page.url())
+                    const isBingHomepage = currentUrl.pathname === '/' &&
+                        (currentUrl.hostname === 'www.bing.com' || currentUrl.hostname === 'cn.bing.com')
 
-                    if (currentUrl.hostname === 'www.bing.com' && currentUrl.pathname === '/') {
+                    if (isBingHomepage) {
                         await this.bot.browser.utils.tryDismissAllMessages(page)
 
                         const loggedIn = await this.checkBingLoginStatus(page)
